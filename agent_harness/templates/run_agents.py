@@ -66,6 +66,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -258,7 +259,69 @@ def last_outcome(task_dir: str) -> str:
         return "never_ran"
     if meta.get("returncode") != 0 or meta.get("timed_out") or meta.get("interrupted"):
         return "infra_failed"
+    if not session_completed(task_dir):
+        return "infra_failed"
     return "ended"
+
+
+def session_completed(task_dir: str) -> bool:
+    """True if the CLI's own log shows a normal end: Claude Code's final `result` event has is_error false;
+    Codex has a `turn.completed` event and no `turn.failed` / `error` event. A session cut off by a usage
+    or rate limit can exit 0 without this; it is then retried like a crash. The session must also have run
+    on the subscription login (subscription_used)."""
+    types, result = set(), None
+    try:
+        with open(os.path.join(task_dir, "harness", "agent_run.log"), errors="replace") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    if ev.get("type") == "error" and str(ev.get("message", "")).startswith("Reconnecting"):
+                        continue                                  # Codex's transient retry notice, not a failure
+                    types.add(ev.get("type"))
+                    if ev.get("type") == "result":
+                        result = ev
+    except OSError:
+        return False
+    if result is not None or "system" in types:                   # Claude Code stream-json
+        ended = result is not None and result.get("is_error") is False
+    else:
+        ended = "turn.completed" in types and not ({"turn.failed", "error"} & types)
+    return ended and subscription_used(task_dir)
+
+
+def subscription_used(task_dir: str, codex_home: str | None = None) -> bool:
+    """True if the CLI session ran on the subscription login, not an API key: Claude Code's init event has
+    apiKeySource "none"; Codex's session file (CODEX_HOME/sessions, found by the thread id in the run log)
+    records a ChatGPT plan_type, which an API-key session does not have."""
+    thread, key_source, is_claude = None, None, False
+    try:
+        with open(os.path.join(task_dir, "harness", "agent_run.log"), errors="replace") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("type") == "system" and ev.get("subtype") == "init":
+                    is_claude, key_source = True, ev.get("apiKeySource")
+                elif ev.get("type") == "thread.started" and thread is None:
+                    thread = ev.get("thread_id")
+    except OSError:
+        return False
+    if is_claude:
+        return key_source == "none"
+    home = codex_home or os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    if not thread:
+        return False
+    for path in glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*-{thread}.jsonl")):
+        with open(path, errors="replace") as fh:
+            if re.search(r'"plan_type":"[^"]+"', fh.read()):
+                return True
+    return False
 
 
 def needs_run(task_dir: str, only_missing: bool) -> bool:

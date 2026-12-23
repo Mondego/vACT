@@ -10,6 +10,7 @@ from spec_harness.harness import (
     MethodSpec,
     InputCase,
     JType,
+    find_arith_modes,
     java_comments,
     mask_comments_and_literals,
     strip_jml_inner_comments,
@@ -66,7 +67,8 @@ def extract_jml_spec(source: str, method_name: str | None = None) -> MethodSpec:
     OpenJML ignores them; comments nested inside a JML annotation (`//@ requires x > 0; // note`) are
     removed. The result is returned as normalized `//@ ..` lines (one per annotation line) in a
     ``MethodSpec``; `helpers` is the source of all other class members (the JML region and the method
-    excluded).
+    excluded). `modes` holds the arithmetic modes the method is verified in: the class's, overridden per
+    side (code / spec) by the method's.
     """
     lines = source.splitlines()
     region = _jml_region(source, method_name)
@@ -82,7 +84,30 @@ def extract_jml_spec(source: str, method_name: str | None = None) -> MethodSpec:
         helpers = members if members.strip() else ""
     imports = "\n".join(l.strip() for l in lines
                         if re.match(r"^\s*import\s+(static\s+)?[\w.]+(\.\*)?\s*;", l))
-    return MethodSpec(jml_block=jml_block, helpers=helpers, imports=imports)
+    # arithmetic modes: the class's (annotations before its body), overridden per side by the method's
+    modes = {m.split("_")[0]: m for m in
+             (find_arith_modes(source[:body_open]) if region is not None else []) + find_arith_modes(jml_block)}
+    return MethodSpec(jml_block=jml_block, helpers=helpers, imports=imports,
+                      modes=tuple(modes[side] for side in ("code", "spec") if side in modes))
+
+
+def skips_verification(source: str, method_name: str | None = None) -> bool:
+    """
+    True if a JML `skipesc` modifier applies to the method, in its own annotations or its class's. OpenJML
+    then does not check the method at all, so its success says nothing about the specification.
+    """
+    region = _jml_region(source, method_name)
+    if region is None:
+        spans = [(0, len(source))]
+    else:
+        r_start, r_end, body_open, _, _ = region
+        spans = [(0, body_open), (r_start, r_end)]
+    for lo, hi in spans:
+        for s, e, _ in java_comments(source[lo:hi]):
+            body = source[lo + s + 2:lo + e]
+            if body.startswith("@") and re.search(r"\bskipesc\b", body):
+                return True
+    return False
 
 
 def _jml_lines(source: str, comments) -> list[str]:

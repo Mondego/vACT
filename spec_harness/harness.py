@@ -151,6 +151,30 @@ _HEADER_WORDS = {
     "non_null", "nullable", "code", "strictly_pure", "function",
 }
 
+# OpenJML arithmetic modes: method (or class) modifiers that set how integer arithmetic is read in the code
+# and in the specification. A check stub must read the specification in the mode it was verified in, so the
+# stubs carry them (MethodSpec.modifier_prefix).
+_ARITH_MODES = tuple(f"{side}_{mode}_math" for side in ("code", "spec") for mode in ("java", "safe", "bigint"))
+# Method modifiers are often written in an annotation of their own, without a ';' (`/*@ code_java_math @*/`,
+# `//@ skipesc`). As header words they start no clause, so they are not read as part of the clause before them.
+_HEADER_WORDS |= set(_ARITH_MODES) | {"skipesc", "skiprac"}
+_ARITH_MODE_RE = re.compile(r"\b(code|spec)_(java|safe|bigint)_math\b")
+
+
+def find_arith_modes(text: str) -> list[str]:
+    """
+    The arithmetic-mode modifiers in the JML annotations of `text` (ordinary comments and code ignored), at
+    most one per side, code then spec. A later one overrides an earlier one of the same side, as a method's
+    mode overrides its class's.
+    """
+    found: dict[str, str] = {}
+    for s, e, _ in java_comments(text):
+        body = text[s + 2:e]
+        if body.startswith("@"):
+            for m in _ARITH_MODE_RE.finditer(body):
+                found[m.group(1)] = m.group(0)
+    return [found[side] for side in ("code", "spec") if side in found]
+
 
 def java_comments(text: str) -> list[tuple[int, int, str]]:
     """
@@ -360,6 +384,19 @@ class MethodSpec:
     imports:       str = ""        # import lines of the source (stubs need them)
     helpers:       str = ""        # other members of the LLM class (e.g. pure helper
                                    # methods the spec calls), inserted inside stub classes
+    modes:         Optional[tuple] = None  # arithmetic modes of the method, its class's included
+                                   # (extract_jml_spec); None: those in jml_block
+
+    # ---- arithmetic modes ----------------------------------------------
+
+    def arith_modes(self) -> list[str]:
+        """The arithmetic modes the specification was verified in (e.g. ['code_java_math'])."""
+        return list(self.modes) if self.modes is not None else find_arith_modes(self.jml_block)
+
+    def modifier_prefix(self) -> str:
+        """The arithmetic modes as a JML modifier for a stub method (`/*@ code_java_math @*/ `), or ''."""
+        modes = self.arith_modes()
+        return f"/*@ {' '.join(modes)} @*/ " if modes else ""
 
     # ---- clause access -------------------------------------------------
 
@@ -1037,7 +1074,7 @@ class StubBuilder:
             f"public class {cname}Harness {{\n"
             f"{self._indent_members(spec.helpers)}"
             f"{jml}\n"
-            f"    public static {ret} {mname}({params_decl}) {{\n"
+            f"    {spec.modifier_prefix()}public static {ret} {mname}({params_decl}) {{\n"
             f"{assumes}\n"
             f"{ret_stmt}\n"
             f"    }}\n"
@@ -1066,7 +1103,7 @@ class StubBuilder:
             f"//@ nullable_by_default\n"
             f"public class {cname}Harness {{\n"
             f"{jml}\n"
-            f"    public static void {mname}({params_decl}) {{\n"
+            f"    {spec.modifier_prefix()}public static void {mname}({params_decl}) {{\n"
             f"{assumes}\n"
             f"    }}\n"
             f"}}\n"
@@ -1137,7 +1174,7 @@ class StubBuilder:
             f"class {cname} {{\n"
             f"{self._indent_members(spec.helpers)}"
             f"{req_block}\n"
-            f"    public static {rt.java_decl()} {mname}({params_decl}) {{\n"
+            f"    {spec.modifier_prefix()}public static {rt.java_decl()} {mname}({params_decl}) {{\n"
             f"        //@ assume false;\n"
             f"{default_ret}\n"
             f"    }}\n"
@@ -1203,7 +1240,8 @@ class StubBuilder:
             body.append("        return _r;")
         else:
             body.append(f"        return {self._renderer.render(rt, output)};")
-        sig = f"    private static {rt.java_decl()} {parsed['method_name']}({self._params_decl(parsed)}) {{\n"
+        sig = (f"    {spec.modifier_prefix()}private static {rt.java_decl()} "
+               f"{parsed['method_name']}({self._params_decl(parsed)}) {{\n")
         tail = "\n".join(body) + "\n    }\n"
         accept = "".join(f"    //@ ensures {t};\n" for t in terms) + sig + tail
         # each term in parentheses: `==>` binds more loosely than `&&` in JML
@@ -1233,7 +1271,8 @@ class StubBuilder:
                        psi: str) -> tuple[str, str]:
         """(accept, refute) stubs asserting psi / !psi on the pinned inputs."""
         assumes = self._input_assumes(parsed, inputs)
-        sig = f"    private static void {parsed['method_name']}__pre({self._params_decl(parsed)}) {{\n"
+        sig = (f"    {spec.modifier_prefix()}private static void "
+               f"{parsed['method_name']}__pre({self._params_decl(parsed)}) {{\n")
         accept = sig + assumes + f"\n        //@ assert {psi};\n    }}\n"
         refute = sig + assumes + f"\n        //@ assert !({psi});\n    }}\n"
         return (self._harness_class(parsed, spec, accept),

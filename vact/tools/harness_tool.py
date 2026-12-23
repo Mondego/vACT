@@ -165,6 +165,30 @@ _HEADER_WORDS = {
     "non_null", "nullable", "code", "strictly_pure", "function",
 }
 
+# OpenJML arithmetic modes: method (or class) modifiers that set how integer arithmetic is read in the code
+# and in the specification. A check stub must read the specification in the mode it was verified in, so the
+# stubs carry them (MethodSpec.modifier_prefix).
+_ARITH_MODES = tuple(f"{side}_{mode}_math" for side in ("code", "spec") for mode in ("java", "safe", "bigint"))
+# Method modifiers are often written in an annotation of their own, without a ';' (`/*@ code_java_math @*/`,
+# `//@ skipesc`). As header words they start no clause, so they are not read as part of the clause before them.
+_HEADER_WORDS |= set(_ARITH_MODES) | {"skipesc", "skiprac"}
+_ARITH_MODE_RE = re.compile(r"\b(code|spec)_(java|safe|bigint)_math\b")
+
+
+def find_arith_modes(text: str) -> list[str]:
+    """
+    The arithmetic-mode modifiers in the JML annotations of `text` (ordinary comments and code ignored), at
+    most one per side, code then spec. A later one overrides an earlier one of the same side, as a method's
+    mode overrides its class's.
+    """
+    found: dict[str, str] = {}
+    for s, e, _ in java_comments(text):
+        body = text[s + 2:e]
+        if body.startswith("@"):
+            for m in _ARITH_MODE_RE.finditer(body):
+                found[m.group(1)] = m.group(0)
+    return [found[side] for side in ("code", "spec") if side in found]
+
 
 def java_comments(text: str) -> list[tuple[int, int, str]]:
     """
@@ -374,6 +398,19 @@ class MethodSpec:
     imports:       str = ""        # import lines of the source (stubs need them)
     helpers:       str = ""        # other members of the LLM class (e.g. pure helper
                                    # methods the spec calls), inserted inside stub classes
+    modes:         Optional[tuple] = None  # arithmetic modes of the method, its class's included
+                                   # (extract_jml_spec); None: those in jml_block
+
+    # ---- arithmetic modes ----------------------------------------------
+
+    def arith_modes(self) -> list[str]:
+        """The arithmetic modes the specification was verified in (e.g. ['code_java_math'])."""
+        return list(self.modes) if self.modes is not None else find_arith_modes(self.jml_block)
+
+    def modifier_prefix(self) -> str:
+        """The arithmetic modes as a JML modifier for a stub method (`/*@ code_java_math @*/ `), or ''."""
+        modes = self.arith_modes()
+        return f"/*@ {' '.join(modes)} @*/ " if modes else ""
 
     # ---- clause access -------------------------------------------------
 
@@ -1051,7 +1088,7 @@ class StubBuilder:
             f"public class {cname}Harness {{\n"
             f"{self._indent_members(spec.helpers)}"
             f"{jml}\n"
-            f"    public static {ret} {mname}({params_decl}) {{\n"
+            f"    {spec.modifier_prefix()}public static {ret} {mname}({params_decl}) {{\n"
             f"{assumes}\n"
             f"{ret_stmt}\n"
             f"    }}\n"
@@ -1080,7 +1117,7 @@ class StubBuilder:
             f"//@ nullable_by_default\n"
             f"public class {cname}Harness {{\n"
             f"{jml}\n"
-            f"    public static void {mname}({params_decl}) {{\n"
+            f"    {spec.modifier_prefix()}public static void {mname}({params_decl}) {{\n"
             f"{assumes}\n"
             f"    }}\n"
             f"}}\n"
@@ -1151,7 +1188,7 @@ class StubBuilder:
             f"class {cname} {{\n"
             f"{self._indent_members(spec.helpers)}"
             f"{req_block}\n"
-            f"    public static {rt.java_decl()} {mname}({params_decl}) {{\n"
+            f"    {spec.modifier_prefix()}public static {rt.java_decl()} {mname}({params_decl}) {{\n"
             f"        //@ assume false;\n"
             f"{default_ret}\n"
             f"    }}\n"
@@ -1217,7 +1254,8 @@ class StubBuilder:
             body.append("        return _r;")
         else:
             body.append(f"        return {self._renderer.render(rt, output)};")
-        sig = f"    private static {rt.java_decl()} {parsed['method_name']}({self._params_decl(parsed)}) {{\n"
+        sig = (f"    {spec.modifier_prefix()}private static {rt.java_decl()} "
+               f"{parsed['method_name']}({self._params_decl(parsed)}) {{\n")
         tail = "\n".join(body) + "\n    }\n"
         accept = "".join(f"    //@ ensures {t};\n" for t in terms) + sig + tail
         # each term in parentheses: `==>` binds more loosely than `&&` in JML
@@ -1247,7 +1285,8 @@ class StubBuilder:
                        psi: str) -> tuple[str, str]:
         """(accept, refute) stubs asserting psi / !psi on the pinned inputs."""
         assumes = self._input_assumes(parsed, inputs)
-        sig = f"    private static void {parsed['method_name']}__pre({self._params_decl(parsed)}) {{\n"
+        sig = (f"    {spec.modifier_prefix()}private static void "
+               f"{parsed['method_name']}__pre({self._params_decl(parsed)}) {{\n")
         accept = sig + assumes + f"\n        //@ assert {psi};\n    }}\n"
         refute = sig + assumes + f"\n        //@ assert !({psi});\n    }}\n"
         return (self._harness_class(parsed, spec, accept),
@@ -2123,7 +2162,8 @@ def extract_jml_spec(source: str, method_name: str | None = None) -> MethodSpec:
     OpenJML ignores them; comments nested inside a JML annotation (`//@ requires x > 0; // note`) are
     removed. The result is returned as normalized `//@ ..` lines (one per annotation line) in a
     ``MethodSpec``; `helpers` is the source of all other class members (the JML region and the method
-    excluded).
+    excluded). `modes` holds the arithmetic modes the method is verified in: the class's, overridden per
+    side (code / spec) by the method's.
     """
     lines = source.splitlines()
     region = _jml_region(source, method_name)
@@ -2139,7 +2179,30 @@ def extract_jml_spec(source: str, method_name: str | None = None) -> MethodSpec:
         helpers = members if members.strip() else ""
     imports = "\n".join(l.strip() for l in lines
                         if re.match(r"^\s*import\s+(static\s+)?[\w.]+(\.\*)?\s*;", l))
-    return MethodSpec(jml_block=jml_block, helpers=helpers, imports=imports)
+    # arithmetic modes: the class's (annotations before its body), overridden per side by the method's
+    modes = {m.split("_")[0]: m for m in
+             (find_arith_modes(source[:body_open]) if region is not None else []) + find_arith_modes(jml_block)}
+    return MethodSpec(jml_block=jml_block, helpers=helpers, imports=imports,
+                      modes=tuple(modes[side] for side in ("code", "spec") if side in modes))
+
+
+def skips_verification(source: str, method_name: str | None = None) -> bool:
+    """
+    True if a JML `skipesc` modifier applies to the method, in its own annotations or its class's. OpenJML
+    then does not check the method at all, so its success says nothing about the specification.
+    """
+    region = _jml_region(source, method_name)
+    if region is None:
+        spans = [(0, len(source))]
+    else:
+        r_start, r_end, body_open, _, _ = region
+        spans = [(0, body_open), (r_start, r_end)]
+    for lo, hi in spans:
+        for s, e, _ in java_comments(source[lo:hi]):
+            body = source[lo + s + 2:lo + e]
+            if body.startswith("@") and re.search(r"\bskipesc\b", body):
+                return True
+    return False
 
 
 def _jml_lines(source: str, comments) -> list[str]:

@@ -19,7 +19,11 @@ Phases (each resumable; re-running skips finished tasks):
              300 s); if verified, Spec-Harness on the evaluation suite (N = 10, dual decisions, 300 s,
              exclude_collection_tasks=False). Integrity failures count as failures. A file without an
              `ensures` clause on solve is not verified (verified=False, status no_postcondition) and
-             scores 0; OpenJML's own result is kept as openjml_verified.
+             scores 0; OpenJML's own result is kept as openjml_verified. A JML `skipesc` on solve or its
+             class (OpenJML then skips the method) is not verified either (status unverified, skipesc=True).
+             A Claude Code or Codex session counts as finished only if its log shows a normal end on the
+             subscription login (cli_session_completed); RQ4_SCORE_SKIP_SUBSCRIPTION_CHECK=1 lifts the
+             subscription part for score / status / csv of sessions whose Codex version records no plan_type.
   status     per run: tasks, submissions, scored
   csv        <out>/rq4_per_task.csv
 
@@ -40,6 +44,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -112,6 +117,10 @@ def agent_env(args, agent: str):
     oj_dir = os.path.dirname(shutil.which(args.openjml) or args.openjml)
     if oj_dir:
         env["PATH"] = oj_dir + os.pathsep + env.get("PATH", "")
+    if agent in ("claude", "codex"):
+        # the CLI agents run on the subscription login only: no API key may reach them (vACT keeps its key)
+        for k in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"):
+            env.pop(k, None)
     if agent == "claude":
         env.update(CLAUDE_CODE_DISABLE_AUTO_MEMORY="1", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1",
                    DISABLE_TELEMETRY="1", DISABLE_ERROR_REPORTING="1",
@@ -130,9 +139,16 @@ def codex_home(args) -> str:
     dst = os.path.join(home, "auth.json")
     if not os.path.exists(dst):
         if not os.path.exists(src):
-            raise SystemExit(f"codex login not found ({src}): run `codex login --api-key` first")
+            raise SystemExit(f"codex login not found ({src}): run `codex login` (ChatGPT) first")
         shutil.copy2(src, dst)
         os.chmod(dst, 0o600)
+    # the subscription login only: a ChatGPT auth.json with no API key in it
+    try:
+        auth = json.load(open(dst))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"codex login unreadable ({dst}): {e}")
+    if auth.get("auth_mode") != "chatgpt" or auth.get("OPENAI_API_KEY"):
+        raise SystemExit(f"codex login in {dst} is not a ChatGPT subscription login: run `codex login` (ChatGPT)")
     return home
 
 
@@ -256,6 +272,7 @@ def session_outcomes(out, arm, agent, bench):
             j = json.load(open(m))
             tid = j.get("task_id") or os.path.basename(os.path.dirname(os.path.dirname(m)))
             res[tid] = ("failed" if j.get("returncode") not in (0,) or j.get("timed_out")
+                        or not cli_session_completed(os.path.dirname(os.path.dirname(m)))
                         else "ok" if j.get("submission_exists") else "no_submission")
     return res
 
@@ -322,7 +339,72 @@ def session_state(out, arm, agent, bench, tid) -> str:
         return "not_run"
     j = json.load(open(meta))
     return ("failed" if j.get("returncode") not in (0,) or j.get("timed_out") or j.get("interrupted")
-            else "finished")
+            or not cli_session_completed(os.path.join(base, tid)) else "finished")
+
+
+def cli_session_completed(task_dir: str) -> bool:
+    """True if the CLI's own log shows a normal end: Claude Code's final `result` event has is_error false;
+    Codex has a `turn.completed` event and no `turn.failed` / `error` event. A session cut off by a usage
+    or rate limit can exit 0 without this; it is then retried like a crash. The session must also have run
+    on the subscription login (subscription_used)."""
+    types, result = set(), None
+    try:
+        with open(os.path.join(task_dir, "harness", "agent_run.log"), errors="replace") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict):
+                    if ev.get("type") == "error" and str(ev.get("message", "")).startswith("Reconnecting"):
+                        continue                                  # Codex's transient retry notice, not a failure
+                    types.add(ev.get("type"))
+                    if ev.get("type") == "result":
+                        result = ev
+    except OSError:
+        return False
+    if result is not None or "system" in types:                   # Claude Code stream-json
+        ended = result is not None and result.get("is_error") is False
+    else:
+        ended = "turn.completed" in types and not ({"turn.failed", "error"} & types)
+    return ended and (SKIP_SUBSCRIPTION_CHECK or subscription_used(task_dir))
+
+
+def subscription_used(task_dir: str, codex_home: str | None = None) -> bool:
+    """True if the CLI session ran on the subscription login, not an API key: Claude Code's init event has
+    apiKeySource "none"; Codex's session file (CODEX_HOME/sessions, found by the thread id in the run log)
+    records a ChatGPT plan_type, which an API-key session does not have."""
+    thread, key_source, is_claude = None, None, False
+    try:
+        with open(os.path.join(task_dir, "harness", "agent_run.log"), errors="replace") as fh:
+            for line in fh:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("type") == "system" and ev.get("subtype") == "init":
+                    is_claude, key_source = True, ev.get("apiKeySource")
+                elif ev.get("type") == "thread.started" and thread is None:
+                    thread = ev.get("thread_id")
+    except OSError:
+        return False
+    if is_claude:
+        return key_source == "none"
+    home = codex_home or os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex")
+    if not thread:
+        return False
+    for path in glob.glob(os.path.join(home, "sessions", "*", "*", "*", f"rollout-*-{thread}.jsonl")):
+        with open(path, errors="replace") as fh:
+            if re.search(r'"plan_type":"[^"]+"', fh.read()):
+                return True
+    return False
+
+
+# RQ4_SCORE_SKIP_SUBSCRIPTION_CHECK=1: score / status / csv of sessions whose Codex session files record no
+# plan_type (older codex-cli versions). Never honored by `agents` (set in main).
+SKIP_SUBSCRIPTION_CHECK = False
 
 
 def final_code(out, arm, agent, bench, tid, original: str):
@@ -367,7 +449,7 @@ def load_verifier():
 
 def cmd_score(args) -> int:
     import spec_harness.eval_llm_response as ev
-    from spec_harness.eval_spec import extract_jml_spec
+    from spec_harness.eval_spec import extract_jml_spec, skips_verification
     from spec_harness.harness import JavaMethodParser, check_integrity
     ev.set_jvm_slots(args.jvm_slots)
     vt = load_verifier()
@@ -377,7 +459,8 @@ def cmd_score(args) -> int:
     if os.path.exists(meta_p) and json.load(open(meta_p)).get("pairs") != args.pairs:
         C.log(f"ERROR: {args.out} was scored with --pairs {json.load(open(meta_p)).get('pairs')}, not {args.pairs}")
         return 2
-    C.atomic_json(meta_p, {"pairs": args.pairs, "provenance": info, "at": C.now()})
+    C.atomic_json(meta_p, {"pairs": args.pairs, "provenance": info, "at": C.now(),
+                           "subscription_check_skipped": SKIP_SUBSCRIPTION_CHECK})
     evals = {b: {t["task_id"]: t for t in json.load(open(EVAL[b]))} for b in args.bench}
     todo, waiting = [], collections.Counter()
     for arm, agent, bench in runs(args):
@@ -434,12 +517,14 @@ def cmd_score(args) -> int:
                                                 timeout=C.EXPERIMENT_TIMEOUT, output_dir=os.path.join(work_dir, "verify"))
                 finally:
                     ev.JVM_SLOTS.release(1)
+                # `skipesc` on solve or its class: OpenJML does not check the method, so its success is no proof
+                skip = skips_verification(code, "solve")
                 rec.update(verify_seconds=round(time.time() - t0, 1), openjml_verified=bool(vr.success),
-                           verified=bool(vr.success) and not no_post,
+                           verified=bool(vr.success) and not no_post and not skip, skipesc=skip,
                            verify_timed_out="Timeout:" in (vr.error_log or ""))
                 if no_post:
                     rec["status"] = "no_postcondition"
-                elif not vr.success:
+                elif not vr.success or skip:
                     rec["status"] = "unverified"
                 else:
                     t1 = time.time()
@@ -496,7 +581,8 @@ def cmd_csv(args) -> int:
         r = json.load(open(p))
         h = r.get("harness") or {}
         row = {k: r.get(k, "") for k in ("arm", "agent", "bench", "task_id", "status", "verified", "openjml_verified",
-                                          "verify_timed_out", "final_source", "verify_seconds", "harness_seconds")}
+                                          "verify_timed_out", "skipesc", "final_source", "verify_seconds",
+                                          "harness_seconds")}
         row.update(integrity_failed=bool(r.get("integrity_failed") or h.get("integrity_failed")),
                    no_postcondition=bool(r.get("no_postcondition") or h.get("no_postcondition")),
                    excluded=h.get("excluded", ""), post_all_unknown=h.get("post_all_unknown", ""),
@@ -560,6 +646,10 @@ def main() -> int:
             p.add_argument("--stale-hours", type=float, default=12.0)
             p.add_argument("--retry-errors", action="store_true", help="re-score tasks whose result is an error")
     a = ap.parse_args()
+    global SKIP_SUBSCRIPTION_CHECK
+    SKIP_SUBSCRIPTION_CHECK = a.cmd != "agents" and os.environ.get("RQ4_SCORE_SKIP_SUBSCRIPTION_CHECK") == "1"
+    if SKIP_SUBSCRIPTION_CHECK:
+        C.log("subscription check of finished sessions SKIPPED (RQ4_SCORE_SKIP_SUBSCRIPTION_CHECK=1)")
     a.out = os.path.abspath(a.out)
     if a.cmd == "agents" and a.sessions is not None:
         if not 1 <= a.sessions <= 8:
