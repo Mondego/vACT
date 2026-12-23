@@ -682,6 +682,31 @@ def test_array_inputs_pinned_elementwise():
     assert "b[0] != null && b[0] == 5;" in boxed
 
 
+def test_arith_mode_modifiers_are_not_part_of_a_clause_and_reach_the_stubs():
+    from spec_harness.eval_spec import extract_jml_spec
+    src = ("public class Solution {\n"
+           "    /*@ requires true;\n      @ ensures \\result == (num < 0 ? -num : num);\n      @*/\n"
+           "    /*@ code_java_math @*/\n"
+           "    public static int solve(int num) { if (num < 0) return -num; else return num; }\n}\n")
+    s = extract_jml_spec(src, "solve")
+    assert s.post_terms() == ["((true)) ==> (\\result == (num < 0 ? -num : num))"], s.post_terms()
+    assert s.modes == ("code_java_math",)
+    parsed = JavaMethodParser().parse(src)
+    accept, refute = StubBuilder().dual_post_stubs(parsed, s, {"num": 5}, 5)
+    for stub in (accept, refute):
+        assert "/*@ code_java_math @*/ private static int solve(" in stub, stub
+        assert "code_java_math);" not in stub
+    pa, pr = StubBuilder().dual_pre_stubs(parsed, s, {"num": 5}, "num > 0")
+    assert "/*@ code_java_math @*/ private static void solve__pre(" in pa
+    # class-level modes count; the method's mode overrides the class's on the same side
+    cls = "/*@ code_safe_math spec_java_math @*/\n" + src
+    assert extract_jml_spec(cls, "solve").modes == ("code_java_math", "spec_java_math")
+    # no mode: stubs unchanged; skipesc is a modifier, not part of the ensures
+    plain = src.replace("    /*@ code_java_math @*/\n", "    //@ skipesc\n")
+    p = extract_jml_spec(plain, "solve")
+    assert p.modes == () and p.modifier_prefix() == "" and "skipesc" not in " ".join(p.post_terms())
+
+
 if __name__ == "__main__":
     import sys
     fails = 0
